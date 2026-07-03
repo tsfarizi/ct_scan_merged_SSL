@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ct_ssl"
+version = "0.1.0"
+authors = [
+    {name = "CT SSL Team"}
+]
+description = "Two-Phase Medical SSL for Brain CT Analysis"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.0.0",
+    "torchvision>=0.15.0",
+    "numpy>=1.24.0",
+    "pandas>=2.0.0",
+    "matplotlib>=3.7.0",
+    "pillow>=9.5.0",
+    "tqdm>=4.65.0",
+    "scikit-learn>=1.2.0",
+    "huggingface_hub>=0.20.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,6 @@
+data/
+.venv/
+checkpoints/
+data_index/
+__pycache__
+Validation/

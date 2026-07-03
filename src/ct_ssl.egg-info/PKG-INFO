@@ -1,0 +1,16 @@
+Metadata-Version: 2.4
+Name: ct_ssl
+Version: 0.1.0
+Summary: Two-Phase Medical SSL for Brain CT Analysis
+Author: CT SSL Team
+Requires-Python: >=3.10
+Description-Content-Type: text/markdown
+Requires-Dist: torch>=2.0.0
+Requires-Dist: torchvision>=0.15.0
+Requires-Dist: numpy>=1.24.0
+Requires-Dist: pandas>=2.0.0
+Requires-Dist: matplotlib>=3.7.0
+Requires-Dist: pillow>=9.5.0
+Requires-Dist: tqdm>=4.65.0
+Requires-Dist: scikit-learn>=1.2.0
+Requires-Dist: huggingface_hub>=0.20.0
