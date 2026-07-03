@@ -123,7 +123,7 @@ def main() -> int:
         calibration_tuples=16, seed=0,
     )
     print(f"GA best_fitness = {res.best_fitness:.4f}")
-    print(f"best λ = {dict(zip(res.group_ids, [round(x,3) for x in res.best_lambda]))}")
+    print(f"best lambda = {dict(zip(res.group_ids, [round(x,3) for x in res.best_lambda]))}")
     print("mean-fitness trend:", [round(h['mean'], 3) for h in res.history])
 
     # --- Phase 3: small SSL finetune (optional) --------------------
