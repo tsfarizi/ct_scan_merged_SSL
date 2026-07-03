@@ -75,6 +75,10 @@ class HeatmapProjector:
     ) -> np.ndarray:
         """Zero out heatmap values where the original image has black background.
         
+        Implements strict background masking: any pixel with intensity == 0
+        (absolute black) is treated as background and zeroed out. A 1-pixel
+        safety margin is applied to prevent ROI boundary leakage.
+        
         Parameters
         ----------
         heatmap : np.ndarray
@@ -97,9 +101,17 @@ class HeatmapProjector:
         if img.ndim == 3:
             img = img.mean(axis=-1)
         
-        # Create binary mask: True where pixel intensity > 0 (foreground)
-        # Use a small threshold to handle floating point precision
-        foreground_mask = img > 1e-6
+        # Strict background mask: pixel intensity == 0 (absolute black)
+        # Use exact zero comparison for absolute black background detection
+        background_mask = img == 0
+        
+        # Apply 1-pixel safety margin to prevent boundary leakage
+        # Dilate the background mask by 1 pixel using morphological operation
+        from scipy.ndimage import binary_dilation
+        background_mask_dilated = binary_dilation(background_mask, iterations=1)
+        
+        # Create foreground mask (inverse of dilated background)
+        foreground_mask = ~background_mask_dilated
         
         # Apply mask: zero out background regions
         masked_heatmap = heatmap * foreground_mask.astype(heatmap.dtype)

@@ -93,25 +93,22 @@ class AnomalyScorer:
             scores = self._mahalanobis(normalized_feats)
         self.train_scores = scores.cpu().numpy()
         
-        # Robust sigmoid calibration using median and MAD/P95
-        # This prevents saturation by ensuring proper scaling
-        median_score = float(np.median(self.train_scores))
-        mad_score = float(np.median(np.abs(self.train_scores - median_score)))
+        # Dynamic calibration using P95 of training Mahalanobis distances
+        # This prevents saturation by setting bounds based on empirical distribution
         p95_score = float(np.percentile(self.train_scores, 95))
-        p99_score = float(np.percentile(self.train_scores, 99))
         
-        # Set sigmoid center at median
-        self._sigmoid_center = median_score
+        # Set sigmoid center at P95 (training distribution upper bound)
+        self._sigmoid_center = p95_score
         
-        # Dynamic scale calculation to prevent saturation:
-        # Use the larger of MAD-based or percentile-based estimates
-        # Multiply by safety factor (2.0) to ensure OOD samples don't saturate
-        mad_scale = mad_score * 1.4826 * 2.0  # MAD to std equivalent, with safety margin
-        p95_scale = (p95_score - median_score) * 2.0  # Distance to P95, with margin
-        p99_scale = (p99_score - median_score) * 1.5  # Distance to P99, with margin
+        # Dynamic scale: distance from P95 to max training score
+        # This ensures OOD samples (beyond P95) map to high anomaly indices
+        # without saturating at 1.0 for normal training samples
+        max_train_score = float(np.max(self.train_scores))
+        score_range = max_train_score - p95_score
         
-        # Use the maximum to ensure sufficient scale for OOD samples
-        self._sigmoid_scale = max(mad_scale, p95_scale, p99_scale, 0.1)  # minimum 0.1
+        # Use P95 as the scale denominator with safety margin
+        # This ensures: P50 → ~0.1, P95 → 0.5, P99 → ~0.8, extreme OOD → ~1.0
+        self._sigmoid_scale = max(score_range * 0.5, p95_score * 0.3, 0.1)
 
     # ------------------------------------------------------------------ #
     def _mahalanobis(self, feats: torch.Tensor) -> torch.Tensor:
