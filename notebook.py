@@ -76,6 +76,15 @@ from ct_ssl.eval import (
 from ct_ssl.data import NewPatientsDataset
 from ct_ssl.loss import multi_view_nt_xent, nt_xent_fused
 from ct_ssl.utils import autocast, gpu_mem_mb, gpu_mem_total_mb
+from ct_ssl.cache_validation import (
+    compute_code_fingerprint,
+    compute_config_fingerprint,
+    compute_data_fingerprint,
+    manifest_to_entries,
+    is_stale,
+    save_metadata,
+    describe_staleness,
+)
 
 print(
     f"device: {diag['device']}  ({diag['name']}, "
@@ -153,6 +162,24 @@ print(
     f"{len(manifest.by_view)} views · "
     f"{len(alignment)} aligned tuples"
 )
+
+# Compute cache fingerprints for version tracking
+_src_root = Path(__file__).parent / "src" / "ct_ssl"
+_notebook_py = Path(__file__)
+_code_hash = compute_code_fingerprint(_src_root, _notebook_py)
+_config_hash = compute_config_fingerprint({
+    "image_size": image_size,
+    "pretrain_epochs": pretrain_epochs,
+    "pretrain_bs": pretrain_bs,
+    "pretrain_accum": pretrain_accum,
+    "pretrain_lr": pretrain_lr,
+    "ga_generations": ga_generations,
+    "ga_population": ga_population,
+    "ga_sigma": ga_sigma,
+    "ga_cal_tuples": ga_cal_tuples,
+})
+_data_hash = compute_data_fingerprint(manifest_to_entries(manifest))
+print(f"cache_fingerprint: code={_code_hash[:12]} config={_config_hash[:12]} data={_data_hash[:12]}")
 
 # %%
 by_view_counts = (
@@ -275,7 +302,15 @@ def _is_corrupt(_p):
         return True
     return not isinstance(_sd, dict) or len(_sd) < 50
 
+# Check for missing or stale expert checkpoints
 _missing = [k for k, p in _out_paths.items() if _is_corrupt(p)]
+_stale = []
+for _view_name, _p in _out_paths.items():
+    if _view_name not in _missing:
+        if is_stale(_p, _code_hash, _config_hash, _data_hash):
+            _stale.append(_view_name)
+            print(describe_staleness(_p, _code_hash, _config_hash, _data_hash))
+
 if run_all_experts:
     _to_train = list(_subs.keys())
 elif run_axial_only or run_sagittal_only or run_coronal_only:
@@ -287,7 +322,7 @@ elif run_axial_only or run_sagittal_only or run_coronal_only:
     if run_coronal_only:
         _to_train.append("coronal")
 else:
-    _to_train = _missing
+    _to_train = _missing + _stale
 
 if _to_train:
     _pbar = tqdm(total=len(_to_train), desc="Phase 1 - experts")
@@ -312,9 +347,11 @@ if _to_train:
             "coronal":  pretrain_log_coronal,
         }[_view_name]
 
-        if _out.exists():
+        if _out.exists() and _view_name not in _stale:
             print(f"[skip] {_out.name} already exists")
         else:
+            if _view_name in _stale:
+                print(f"[retrain] {_out.name} is stale, retraining...")
             _tpl, _sd = load_radimagenet_resnet50(CFG.radimagenet_path, device=pinned_device)
             _bb = ResNet50Features().to(pinned_device)
             _bb.backbone.load_state_dict(_sd, strict=False)
@@ -326,6 +363,14 @@ if _to_train:
 
             _res = pretrain_expert(_bb, _proj, _ds, _cfg_t, device=pinned_device, progress_cb=_cb)
             torch.save(_res.final_state["backbone"], _out)
+            # Save metadata for cache validation
+            save_metadata(
+                _out,
+                code_hash=_code_hash,
+                config_hash=_config_hash,
+                data_hash=_data_hash,
+                extra={"view": _view_name, "best_loss": float(_res.best_loss)}
+            )
             print(
                 f"  [done] {_out.name}  best_loss={_res.best_loss:.4f}  "
                 f"slices={len(_ds)}"
@@ -436,6 +481,13 @@ ga_log: list = []
 ga_result = None
 
 _merged_path = CFG.merged_backbone_path
+
+# Check if merged_backbone.pt is stale (code/config/data changed)
+_merged_is_stale = is_stale(_merged_path, _code_hash, _config_hash, _data_hash)
+if _merged_is_stale and _merged_path.exists():
+    print(describe_staleness(_merged_path, _code_hash, _config_hash, _data_hash))
+    _merged_path.unlink(missing_ok=True)
+
 _should_run = (
     merged_model is not None
     and (not _merged_path.exists() or _merged_path.stat().st_size == 0)
@@ -468,7 +520,7 @@ if _should_run:
         f"best lambda = {dict(zip(ga_result.group_ids, [round(x,3) for x in ga_result.best_lambda]))}"
     )
 elif merged_model is not None:
-    print("> merged_backbone.pt already exists. Skipping GA.")
+    print("> merged_backbone.pt is up-to-date. Skipping GA.")
 else:
     print("> Phase 2 ready. Run Phase 1 first, then re-run this cell.")
 
@@ -554,26 +606,70 @@ else:
     print("> Fine-tune skipped (set run_ssl_finetune=True to enable).")
 
 # %%
-if ssl_module is None:
+# Check if scorer/retriever need re-computation
+_scorer_path = CFG.checkpoint_dir / "anomaly_scorer.pt"
+_retriever_path = CFG.checkpoint_dir / "faiss_index.pt"
+_scorer_stale = is_stale(_scorer_path, _code_hash, _config_hash, _data_hash)
+_retriever_stale = is_stale(_retriever_path, _code_hash, _config_hash, _data_hash)
+
+if _scorer_stale or _retriever_stale:
+    if _scorer_stale and _scorer_path.exists():
+        print(describe_staleness(_scorer_path, _code_hash, _config_hash, _data_hash))
+    if _retriever_stale and _retriever_path.exists():
+        print(describe_staleness(_retriever_path, _code_hash, _config_hash, _data_hash))
+
+if ssl_module is None or merged_model is None:
     scorer = None
     retriever = None
     train_feats = None
-    print("> ssl_module not available.")
-else:
+    print("> Deployment modules not available. Run Phase 1 and Phase 2 first.")
+elif _scorer_stale or _retriever_stale:
+    # Re-compute embeddings using aligned single-view axial backbone features
     ssl_module.eval()
+    merged_model.eval()
     _feats: list = []
     with torch.no_grad():
         for _i in range(len(dataset)):
-            _x = dataset[_i].views.unsqueeze(0).to(pinned_device)
-            with autocast(enabled=torch.cuda.is_available()):
-                _out = ssl_module(_x)
-            _feats.append(_out["fused_feats"].cpu())
+            # Extract ONLY axial view (index 0) to match Phase 5 validation topology
+            _axial_img = dataset[_i].views[0].unsqueeze(0).to(pinned_device)
+            # Forward through raw backbone to align with inference path
+            _feats.append(merged_model(_axial_img).cpu())
     train_feats = torch.cat(_feats, dim=0)
     scorer = AnomalyScorer()
     scorer.fit(train_feats)
     retriever = Retriever(dim=train_feats.size(-1))
     retriever.fit(train_feats)
-    print(f"Scorer & Retriever fitted on {train_feats.shape[0]} training embeddings.")
+    print(f"Scorer & Retriever re-fitted on {train_feats.shape[0]} single-view Axial backbone embeddings (cache invalidated).")
+elif _scorer_path.exists() and _retriever_path.exists():
+    # Load existing scorer/retriever
+    _scorer_data = torch.load(_scorer_path, map_location="cpu", weights_only=False)
+    scorer = AnomalyScorer()
+    scorer.mu = _scorer_data["mu"]
+    scorer.inv_cov = _scorer_data["inv_cov"]
+    scorer._sigmoid_center = _scorer_data["sigmoid_center"]
+    scorer._sigmoid_scale = _scorer_data["sigmoid_scale"]
+    
+    retriever = Retriever(dim=CFG.ssl_hidden_dim)
+    retriever.embs = torch.load(_retriever_path, map_location="cpu", weights_only=False)
+    train_feats = None
+    print("Scorer & Retriever loaded from cache (up-to-date).")
+else:
+    # First run - compute and fit using aligned single-view axial backbone features
+    ssl_module.eval()
+    merged_model.eval()
+    _feats: list = []
+    with torch.no_grad():
+        for _i in range(len(dataset)):
+            # Extract ONLY axial view (index 0) to match Phase 5 validation topology
+            _axial_img = dataset[_i].views[0].unsqueeze(0).to(pinned_device)
+            # Forward through raw backbone to align with inference path
+            _feats.append(merged_model(_axial_img).cpu())
+    train_feats = torch.cat(_feats, dim=0)
+    scorer = AnomalyScorer()
+    scorer.fit(train_feats)
+    retriever = Retriever(dim=train_feats.size(-1))
+    retriever.fit(train_feats)
+    print(f"Scorer & Retriever fitted on {train_feats.shape[0]} single-view Axial backbone embeddings.")
 
 # %%
 # Dashboard selector
@@ -743,7 +839,23 @@ else:
 # %%
 if ssl_module is not None and merged_model is not None:
     torch.save(merged_model.state_dict(), CFG.merged_backbone_path)
+    save_metadata(
+        CFG.merged_backbone_path,
+        code_hash=_code_hash,
+        config_hash=_config_hash,
+        data_hash=_data_hash,
+        extra={"phase": "merged_backbone", "ga_result": ga_result is not None}
+    )
+    
     torch.save(ssl_module.state_dict(), CFG.ssl_projection_path)
+    save_metadata(
+        CFG.ssl_projection_path,
+        code_hash=_code_hash,
+        config_hash=_config_hash,
+        data_hash=_data_hash,
+        extra={"phase": "ssl_projection"}
+    )
+    
     if scorer is not None:
         torch.save(
             {
@@ -754,9 +866,26 @@ if ssl_module is not None and merged_model is not None:
             },
             CFG.checkpoint_dir / "anomaly_scorer.pt",
         )
+        save_metadata(
+            CFG.checkpoint_dir / "anomaly_scorer.pt",
+            code_hash=_code_hash,
+            config_hash=_config_hash,
+            data_hash=_data_hash,
+            extra={"phase": "anomaly_scorer"}
+        )
+    
     if retriever is not None and retriever.embs is not None:
         torch.save(retriever.embs, CFG.checkpoint_dir / "faiss_index.pt")
+        save_metadata(
+            CFG.checkpoint_dir / "faiss_index.pt",
+            code_hash=_code_hash,
+            config_hash=_config_hash,
+            data_hash=_data_hash,
+            extra={"phase": "faiss_index", "n_embeddings": len(retriever.embs)}
+        )
+    
     print(f"** Saved to ** `{CFG.checkpoint_dir}`")
+    print(f"   Metadata sidecars written for cache validation")
 else:
     print("> run Phase 1 + Phase 2 first")
 
