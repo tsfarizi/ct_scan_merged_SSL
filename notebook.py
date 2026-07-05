@@ -39,6 +39,7 @@ diag = gpu_diag()
 import numpy as np
 import pandas as pd
 import torch
+from sklearn.decomposition import PCA
 
 from ct_ssl.config import CFG
 from ct_ssl.config import NotebookConfig
@@ -97,14 +98,14 @@ nb_cfg = NotebookConfig(
     pretrain_lr=3e-4,
     
     # Phase 2: Genetic Algorithm
-    ga_generations=12,
-    ga_population=8,
+    ga_generations=30,
+    ga_population=16,
     ga_sigma=0.15,
-    ga_cal_tuples=24,
+    ga_cal_tuples=45,
     
     # Phase 4: SSL Fine-tuning
     ssl_finetune_epochs=5,
-    run_ssl_finetune=False,
+    run_ssl_finetune=True,
     
     # Phase 4: Dashboard
     test_tuple_index=10,
@@ -112,7 +113,7 @@ nb_cfg = NotebookConfig(
     
     # Phase 5: New Patient Evaluation
     selected_patient="AX_HJ",
-    slice_index=0,
+    slice_index=40,
 )
 nb_cfg.validate()
 
@@ -319,6 +320,13 @@ if _to_train:
             _bb = ResNet50Features().to(pinned_device)
             _bb.backbone.load_state_dict(_sd, strict=False)
             _bb = _bb.to(pinned_device)
+            
+            # Freeze early layers (stem to stage2) to prevent overfitting on small dataset
+            # Only stage3 and stage4 will be trainable
+            for name, param in _bb.backbone.named_parameters():
+                if 'layer1' in name or 'layer2' in name or 'conv1' in name or 'bn1' in name:
+                    param.requires_grad = False
+            
             _proj = SimCLRProjection(in_dim=2048, hidden_dim=2048, out_dim=128).to(pinned_device)
 
             def _cb(_d, _l=_log):
@@ -394,10 +402,10 @@ else:
 
 # %%
 # GA configuration
-ga_generations = 12
-ga_population = 8
+ga_generations = 30
+ga_population = 16
 ga_sigma = 0.15
-ga_cal_tuples = 24
+ga_cal_tuples = 45
 
 print(
     f"GA config: generations={ga_generations}, population={ga_population}, "
@@ -421,6 +429,12 @@ else:
     
     _template = ResNet50Features().to(pinned_device)
     _template.backbone.load_state_dict(_sd_a, strict=False)
+    
+    # Freeze early layers (stem to stage2) to prevent overfitting on small dataset
+    # Only stage3 and stage4 will be trainable
+    for name, param in _template.backbone.named_parameters():
+        if 'layer1' in name or 'layer2' in name or 'conv1' in name or 'bn1' in name:
+            param.requires_grad = False
     
     # Force 3-expert configuration layout specification
     _spec = build_grouped_merge_spec(_sd_a, _sd_b, _sd_c)
@@ -494,7 +508,7 @@ else:
 # %%
 # Optional fine-tune config
 ssl_finetune_epochs = 5
-run_ssl_finetune = False
+run_ssl_finetune = True
 
 print(f"Fine-tune epochs: {ssl_finetune_epochs}, enabled: {run_ssl_finetune}")
 
@@ -564,8 +578,10 @@ else:
     
     with torch.no_grad():
         for i in range(len(dataset)):
-            # Force single-view Axial coordinate isolation
-            axial_img = dataset[i].views[0].unsqueeze(0).to(pinned_device)
+            # Alignment tuple order: (0) Sagittal, (1) Axial, (2) Coronal
+            # Extract ONLY axial view (index 1) to match Phase 5 validation topology
+            _axial_idx = dataset.alignment.views.index("Axial")
+            axial_img = dataset[i].views[_axial_idx].unsqueeze(0).to(pinned_device)
             
             # Forward pass through raw merged backbone to align mathematical distributions
             feats = merged_model(axial_img)
@@ -573,12 +589,18 @@ else:
             
     train_feats = torch.cat(_feats, dim=0)
     
-    scorer = AnomalyScorer()
-    scorer.fit(train_feats)
+    # Apply PCA dimensionality reduction to prevent overfitting (2048 → 64)
+    # Small dataset (90 tuples) with high-dimensional features causes covariance shrinkage
+    pca = PCA(n_components=64, random_state=42)
+    train_feats_reduced = pca.fit_transform(train_feats.numpy())
+    train_feats_reduced = torch.from_numpy(train_feats_reduced)
     
-    retriever = Retriever(dim=train_feats.size(-1))
-    retriever.fit(train_feats)
-    print(f"Scorer & Retriever successfully fitted on {train_feats.shape[0]} single-view Axial backbone embeddings.")
+    scorer = AnomalyScorer()
+    scorer.fit(train_feats_reduced)
+    
+    retriever = Retriever(dim=train_feats_reduced.size(-1))
+    retriever.fit(train_feats_reduced)
+    print(f"Scorer & Retriever successfully fitted on {train_feats_reduced.shape[0]} single-view Axial backbone embeddings (PCA: 2048 → 64 dims).")
 
 # %%
 # Dashboard selector
@@ -605,16 +627,22 @@ else:
         _xq = dataset[_i].views.unsqueeze(0).to(pinned_device)
         _oq = ssl_module(_xq)
         _fused = _oq["fused_feats"].cpu()
-    _ai = float(scorer.anomaly_index(_fused)[0])
-    _scores, _neigh = retriever.top_k(_fused, k=_k)
+    # Apply PCA transformation to match training distribution
+    _fused_reduced = torch.from_numpy(pca.transform(_fused.numpy()))
+    _ai = float(scorer.anomaly_index(_fused_reduced)[0])
+    _scores, _neigh = retriever.top_k(_fused_reduced, k=_k)
     _neigh = _neigh[0].tolist()
     _penult = merged_model.forward_penultimate(dataset[_i].views.to(pinned_device))
     _per_patch = _penult[0].permute(1, 2, 0).cpu()
+    # Apply PCA transformation to patch features (7x7x2048 → 7x7x64)
+    _g, _, _D = _per_patch.shape
+    _per_patch_flat = _per_patch.reshape(_g * _g, _D).numpy()
+    _per_patch_reduced = torch.from_numpy(pca.transform(_per_patch_flat)).reshape(_g, _g, -1)
     _heat = HeatmapProjector(scorer, grid=7)
     # Load original image for background masking
     from PIL import Image as _Image_orig
     _orig_img = np.array(_Image_orig.open(dataset[_i].paths[0]).convert("L").resize((224, 224)))
-    _hm = _heat.to_pixel(_per_patch, target_hw=(224, 224), original_image=_orig_img)
+    _hm = _heat.to_pixel(_per_patch_reduced, target_hw=(224, 224), original_image=_orig_img)
     _axial_views = dataset[_i].views.cpu()
     _cls_zshot = classify_tuple(_axial_views, _ai, _hm)
     dash = {
@@ -814,7 +842,9 @@ else:
             img = sample['image'].unsqueeze(0).to(pinned_device)
             with autocast(enabled=torch.cuda.is_available()):
                 feats = merged_model(img)
-            ai = float(scorer.anomaly_index(feats.cpu())[0])
+            # Apply PCA transformation to match training distribution
+            feats_reduced = torch.from_numpy(pca.transform(feats.cpu().numpy()))
+            ai = float(scorer.anomaly_index(feats_reduced)[0])
             pid = sample['patient_id']
             if pid not in patient_embeddings:
                 patient_embeddings[pid] = []
@@ -823,7 +853,7 @@ else:
                 'dataset_idx': dataset_idx,
                 'slice_idx': sample['slice_idx'],
                 'path': sample['path'],
-                'embedding': feats.cpu(),
+                'embedding': feats_reduced,
                 'anomaly_index': ai,
             })
             patient_anomaly_stats[pid].append(ai)
@@ -853,7 +883,7 @@ else:
 # %%
 # Patient selector
 selected_patient = patient_ids[0] if patient_ids else None
-slice_index = 0
+slice_index = 40
 
 print(f"Selected patient: {selected_patient}, slice index: {slice_index}")
 
@@ -887,6 +917,12 @@ else:
             img_dev = sample_tensor.unsqueeze(0).to(pinned_device)
             penult = merged_model.forward_penultimate(img_dev)
             per_patch = penult[0].permute(1, 2, 0).cpu()
+            # Apply PCA transformation to patch features (7x7x2048 → 7x7x64)
+            _g5, _, _D5 = per_patch.shape
+            per_patch_flat = per_patch.reshape(_g5 * _g5, _D5).numpy()
+            if np.isnan(per_patch_flat).any():
+                per_patch_flat = np.nan_to_num(per_patch_flat, nan=0.0)
+            per_patch = torch.from_numpy(pca.transform(per_patch_flat)).reshape(_g5, _g5, -1)
             heat = HeatmapProjector(scorer, grid=7)
             # Pass original image for background masking (zero out black pixels)
             hm = heat.to_pixel(per_patch, target_hw=(224, 224), original_image=img_arr)
