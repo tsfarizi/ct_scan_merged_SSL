@@ -1,5 +1,3 @@
-"""Genetic-algorithm evolution of the per-block λ vector."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -35,11 +33,9 @@ def evolve(
     seed: int = 0,
     progress_cb: Optional[Callable[[dict], None]] = None,
 ) -> EvolutionResult:
-    """Run a simple (μ+λ) genetic algorithm on the per-block λ vector."""
     rng = np.random.default_rng(seed)
     n_blocks = model.n_blocks
 
-    # Initial population: anchor at 0.5, then 7 random perturbations.
     pop: List[Genome] = [Genome.from_value(n_blocks, 0.5)]
     for _ in range(population - 1):
         g = Genome.random(n_blocks, rng).mutate(rng, sigma=sigma, p=1.0)
@@ -49,7 +45,6 @@ def evolve(
     best_so_far = -float("inf")
     best_vec = pop[0].vec.copy()
 
-    # Build a small calibration loader for BN refit + fitness.
     n_cal = min(calibration_tuples, len(dataset))
     sub_indices = list(range(n_cal))
     sub = torch.utils.data.Subset(dataset, sub_indices)
@@ -58,12 +53,10 @@ def evolve(
     )
 
     for gen in range(n_generations):
-        # Evaluate
         for g in pop:
-            if g.fitness < 0:  # not yet evaluated
+            if g.fitness < 0:
                 with torch.no_grad():
                     model.set_lambda(g.as_tensor())
-                # Refit BN running stats (essential for cross-architecture merges)
                 model.calibrate_bn(cal_loader, device=device, momentum=1.0)
                 g.fitness = compute_fitness(
                     model=model,
@@ -89,11 +82,9 @@ def evolve(
             except Exception:
                 pass
 
-        # Next generation: elitism + tournament selection + crossover/mutation
         new_pop: List[Genome] = []
         for elite in pop[:elitism]:
             new_pop.append(Genome(vec=elite.vec.copy(), fitness=elite.fitness))
-        # tournament
         def tournament() -> Genome:
             k = 3
             sel = list(rng.choice(pop, size=k, replace=False))
@@ -106,10 +97,8 @@ def evolve(
             new_pop.append(child)
         pop = new_pop
 
-    # Apply best
     with torch.no_grad():
         model.set_lambda(torch.from_numpy(best_vec).to(device, non_blocking=True))
-    # Refit BN one final time on the best λ.
     model.calibrate_bn(cal_loader, device=device, momentum=1.0)
 
     return EvolutionResult(

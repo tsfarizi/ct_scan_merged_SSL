@@ -1,24 +1,9 @@
-"""Medical evaluation metrics for a 4-way stroke classifier.
-
-Produces a dict with:
-  * ``accuracy``           : scalar global accuracy
-  * ``confusion``         : (C, C) int matrix (rows = true, cols = pred)
-  * ``per_class``         : list of dicts, one per class
-        {``name``, ``precision``, ``recall``, ``f1``,
-         ``support_true``, ``support_pred``}
-  * ``macro`` / ``weighted`` : aggregate P/R/F1
-  * ``preds``, ``labels``  : raw arrays
-"""
-
 from __future__ import annotations
 
 from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
 
-# Display order of the four target classes.  Defined here as a local
-# constant (rather than re-importing from ``training.classifier``)
-# to break the circular import between eval and training.
 CLASS_NAMES: Tuple[str, ...] = ("Normal", "Iskemik", "Hemoragik", "Tidak Layak")
 
 
@@ -31,7 +16,6 @@ def compute_classification_metrics(
     labels: Sequence[int],
     class_names: Sequence[str] = CLASS_NAMES,
 ) -> Dict:
-    """Return the standard medical-evaluation block for a 4-way classifier."""
     preds = np.asarray(preds, dtype=np.int64)
     labels = np.asarray(labels, dtype=np.int64)
     C = len(class_names)
@@ -97,7 +81,6 @@ def compute_classification_metrics(
 
 
 def format_metrics_table(metrics: Dict) -> str:
-    """Plain-text rendering of a metrics dict — for logging or display."""
     rows = metrics["per_class"]
     header = f"{'class':<14} {'precision':>10} {'recall':>10} {'f1':>10} {'n_true':>8}"
     lines = [header, "-" * len(header)]
@@ -119,7 +102,6 @@ def format_metrics_table(metrics: Dict) -> str:
 
 
 def render_confusion_heatmap(metrics: Dict) -> "matplotlib.Figure":
-    """Render the confusion matrix as a matplotlib heatmap."""
     import matplotlib.pyplot as plt
     cm = metrics["confusion"]
     names = metrics["class_names"]

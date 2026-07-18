@@ -13,24 +13,6 @@
 #     name: python3
 # ---
 
-# %% [markdown]
-# # Two-Phase Medical SSL — Brain CT
-#
-# **Phase 1 · Decoupled experts** → **Phase 2 · Group-wise evolutionary merger** → **Unsupervised evaluation on new patients**
-#
-# - 3 specialists: **Axial** + **Sagittal** + **Coronal** (RadImageNet init)
-# - SimCLR pretraining with **gradient accumulation**, **LinearWarmup + CosineAnnealing**, and **radiology-safe augmentation**
-# - Merger with a **10-dimensional genome** (2 parameters per group × 5 groups: stem, stage1…stage4)
-# - Cross-view NT-Xent on the 90 aligned tuples, **calibration only**
-# - Zero-shot classification: *Normal / Hemoragik / Iskemik / Tidak Layak*
-# - **Group 5: Unsupervised evaluation on 3 new patients (269 slices) with heatmap + ROI detection**
-#
-# > **Auto-execute** — the notebook automatically trains the 3 experts (if missing), runs the GA merger (if not yet run).
-#
-
-# %% [markdown]
-# ## Imports & GPU Setup
-
 # %%
 from ct_ssl.runtime import force_cuda, gpu_diag, assert_cuda_or_die
 pinned_device = force_cuda(device_index=0)
@@ -85,33 +67,24 @@ print(
 print(f"VRAM in use: {gpu_mem_mb():.0f}/{gpu_mem_total_mb():.0f} MB")
 print("groups:", GROUPS)
 
-# %% [markdown]
-# ## Group 1 · Reactive Data Pipeline
-
 # %%
-# Notebook configuration
 nb_cfg = NotebookConfig(
-    # Phase 1: Expert Pretraining
     pretrain_epochs=15,
     pretrain_bs=4,
     pretrain_accum=8,
     pretrain_lr=3e-4,
     
-    # Phase 2: Genetic Algorithm
     ga_generations=30,
     ga_population=16,
     ga_sigma=0.15,
     ga_cal_tuples=45,
     
-    # Phase 4: SSL Fine-tuning
     ssl_finetune_epochs=5,
     run_ssl_finetune=True,
     
-    # Phase 4: Dashboard
     test_tuple_index=10,
     top_k=4,
     
-    # Phase 5: New Patient Evaluation
     selected_patient="AX_HJ",
     slice_index=40,
 )
@@ -121,13 +94,7 @@ print("Notebook configuration loaded:")
 for key, value in nb_cfg.to_dict().items():
     print(f"  {key}: {value}")
 
-# %% [markdown]
-# **Pipeline configuration**
-#
-# Parameter konfigurasi diatur langsung sebagai variabel Python.
-
 # %%
-# Pipeline configuration
 disk_cache_switch = True
 image_size = CFG.image_size
 cache_size = CFG.cache_size
@@ -166,27 +133,12 @@ print(by_view_counts.to_string(index=False))
 print("\n=== First 8 aligned positive tuples ===")
 print(alignment_preview.to_string())
 
-# %% [markdown]
-# ## Group 2 · Phase 1 — Decoupled Domain-Specific Pretraining
-#
-# **Auto-execute** — jika ada expert checkpoint yang hilang di `checkpoints/`, expert tersebut akan dilatih otomatis.
-#
-# | Expert | Init | Sub-folders | n_slices |
-# |---|---|---|---|
-# | **Axial**    | RadImageNet | `data/Axial/{Bawah,Atas,Wajah,Tengah} Kepala` | ~380 |
-# | **Sagittal** | RadImageNet | `data/Sagittal/Sagittal Kepala` (merged 1+2+3) | ~264 |
-# | **Coronal**  | RadImageNet | `data/Coronal/Coronal Wajah` (merged 1+2) | ~200 |
-#
-# SimCLR dengan **grad-accumulation**, **LinearWarmup → CosineAnnealing**, dan **radiology-safe augmentation** (no color jitter).
-
 # %%
-# Pretrain config
 pretrain_epochs = 15
 pretrain_bs = 4
 pretrain_accum = 8
 pretrain_lr = 3e-4
 
-# Untuk retrain manual, ubah variabel di bawah:
 run_all_experts = False
 run_axial_only = False
 run_sagittal_only = False
@@ -197,9 +149,7 @@ print(
     f"{pretrain_bs} x {pretrain_accum} = {pretrain_bs * pretrain_accum}"
 )
 
-
 # %%
-# Helper: safe load state dicts
 def _load_one(_p):
     if not _p.exists() or _p.stat().st_size == 0:
         return None
@@ -233,7 +183,6 @@ def safe_load_func(_out_paths):
         _load_one(_out_paths["sagittal"]),
         _load_one(_out_paths["coronal"]),
     )
-
 
 # %%
 from tqdm.auto import tqdm
@@ -321,8 +270,6 @@ if _to_train:
             _bb.backbone.load_state_dict(_sd, strict=False)
             _bb = _bb.to(pinned_device)
             
-            # Freeze early layers (stem to stage2) to prevent overfitting on small dataset
-            # Only stage3 and stage4 will be trainable
             for name, param in _bb.backbone.named_parameters():
                 if 'layer1' in name or 'layer2' in name or 'conv1' in name or 'bn1' in name:
                     param.requires_grad = False
@@ -392,16 +339,7 @@ if any(_logs.values()):
 else:
     print("> no Phase 1 logs yet (all experts were already trained)")
 
-# %% [markdown]
-# ## Group 3 · Phase 2 — Group-wise Evolutionary Merger
-#
-# **Auto-execute** — jika tidak ada `merged_backbone.pt`, GA akan berjalan otomatis menggabungkan expert **axial × coronal**.
-# Search space 106-block di-reduksi menjadi **5 functional groups** (stem, stage1…stage4).
-#
-# **90 aligned positive tuples** hanya digunakan sebagai GA calibration anchor — tidak melatih Phase 1 expert.
-
 # %%
-# GA configuration
 ga_generations = 30
 ga_population = 16
 ga_sigma = 0.15
@@ -430,13 +368,10 @@ else:
     _template = ResNet50Features().to(pinned_device)
     _template.backbone.load_state_dict(_sd_a, strict=False)
     
-    # Freeze early layers (stem to stage2) to prevent overfitting on small dataset
-    # Only stage3 and stage4 will be trainable
     for name, param in _template.backbone.named_parameters():
         if 'layer1' in name or 'layer2' in name or 'conv1' in name or 'bn1' in name:
             param.requires_grad = False
     
-    # Force 3-expert configuration layout specification
     _spec = build_grouped_merge_spec(_sd_a, _sd_b, _sd_c)
     merged_model = GroupedMergedResNet(_spec, _template).to(pinned_device)
     print("Merged model built securely (axial x coronal x sagittal).")
@@ -502,11 +437,7 @@ if ga_log:
 else:
     print("> (no GA logs yet - GA was skipped or already completed)")
 
-# %% [markdown]
-# ## Group 4 · Tri-centric Diagnostic Dashboard
-
 # %%
-# Optional fine-tune config
 ssl_finetune_epochs = 5
 run_ssl_finetune = True
 
@@ -578,19 +509,14 @@ else:
     
     with torch.no_grad():
         for i in range(len(dataset)):
-            # Alignment tuple order: (0) Sagittal, (1) Axial, (2) Coronal
-            # Extract ONLY axial view (index 1) to match Phase 5 validation topology
             _axial_idx = dataset.alignment.views.index("Axial")
             axial_img = dataset[i].views[_axial_idx].unsqueeze(0).to(pinned_device)
             
-            # Forward pass through raw merged backbone to align mathematical distributions
             feats = merged_model(axial_img)
             _feats.append(feats.cpu())
             
     train_feats = torch.cat(_feats, dim=0)
     
-    # Apply PCA dimensionality reduction to prevent overfitting (2048 → 64)
-    # Small dataset (90 tuples) with high-dimensional features causes covariance shrinkage
     pca = PCA(n_components=64, random_state=42)
     train_feats_reduced = pca.fit_transform(train_feats.numpy())
     train_feats_reduced = torch.from_numpy(train_feats_reduced)
@@ -603,7 +529,6 @@ else:
     print(f"Scorer & Retriever successfully fitted on {train_feats_reduced.shape[0]} single-view Axial backbone embeddings (PCA: 2048 → 64 dims).")
 
 # %%
-# Dashboard selector
 _n = len(dataset)
 test_tuple_index = min(10, _n - 1)
 top_k = 4
@@ -627,19 +552,16 @@ else:
         _xq = dataset[_i].views.unsqueeze(0).to(pinned_device)
         _oq = ssl_module(_xq)
         _fused = _oq["fused_feats"].cpu()
-    # Apply PCA transformation to match training distribution
     _fused_reduced = torch.from_numpy(pca.transform(_fused.numpy()))
     _ai = float(scorer.anomaly_index(_fused_reduced)[0])
     _scores, _neigh = retriever.top_k(_fused_reduced, k=_k)
     _neigh = _neigh[0].tolist()
     _penult = merged_model.forward_penultimate(dataset[_i].views.to(pinned_device))
     _per_patch = _penult[0].permute(1, 2, 0).cpu()
-    # Apply PCA transformation to patch features (7x7x2048 → 7x7x64)
     _g, _, _D = _per_patch.shape
     _per_patch_flat = _per_patch.reshape(_g * _g, _D).numpy()
     _per_patch_reduced = torch.from_numpy(pca.transform(_per_patch_flat)).reshape(_g, _g, -1)
     _heat = HeatmapProjector(scorer, grid=7)
-    # Load original image for background masking
     from PIL import Image as _Image_orig
     _orig_img = np.array(_Image_orig.open(dataset[_i].paths[0]).convert("L").resize((224, 224)))
     _hm = _heat.to_pixel(_per_patch_reduced, target_hw=(224, 224), original_image=_orig_img)
@@ -793,18 +715,6 @@ if ssl_module is not None and merged_model is not None:
 else:
     print("> run Phase 1 + Phase 2 first")
 
-# %% [markdown]
-# ## Group 5 · Unsupervised Evaluation on New Patients
-#
-# Evaluasi model pada **3 pasien baru tanpa label** dari folder `Validation/`.
-# Setiap pasien memiliki ~90 slice gambar axial.
-#
-# Pipeline:
-# 1. Load 269 slice dari 3 pasien (AX_HJ, AX_AZMI, AX_DARLIS)
-# 2. Ekstrak embedding menggunakan `merged_model` hasil GA merger
-# 3. Hitung anomaly index per pasien
-# 4. Visualisasi heatmap dan ROI untuk analisis kualitatif
-
 # %%
 new_patients_dir = CFG.data_root / "Validation"
 new_patients_ct_config = CTConfig(
@@ -842,7 +752,6 @@ else:
             img = sample['image'].unsqueeze(0).to(pinned_device)
             with autocast(enabled=torch.cuda.is_available()):
                 feats = merged_model(img)
-            # Apply PCA transformation to match training distribution
             feats_reduced = torch.from_numpy(pca.transform(feats.cpu().numpy()))
             ai = float(scorer.anomaly_index(feats_reduced)[0])
             pid = sample['patient_id']
@@ -881,7 +790,6 @@ else:
     display(stats_df)
 
 # %%
-# Patient selector
 selected_patient = patient_ids[0] if patient_ids else None
 slice_index = 40
 
@@ -917,14 +825,12 @@ else:
             img_dev = sample_tensor.unsqueeze(0).to(pinned_device)
             penult = merged_model.forward_penultimate(img_dev)
             per_patch = penult[0].permute(1, 2, 0).cpu()
-            # Apply PCA transformation to patch features (7x7x2048 → 7x7x64)
             _g5, _, _D5 = per_patch.shape
             per_patch_flat = per_patch.reshape(_g5 * _g5, _D5).numpy()
             if np.isnan(per_patch_flat).any():
                 per_patch_flat = np.nan_to_num(per_patch_flat, nan=0.0)
             per_patch = torch.from_numpy(pca.transform(per_patch_flat)).reshape(_g5, _g5, -1)
             heat = HeatmapProjector(scorer, grid=7)
-            # Pass original image for background masking (zero out black pixels)
             hm = heat.to_pixel(per_patch, target_hw=(224, 224), original_image=img_arr)
 
         cls_result = classify_tuple(sample_tensor.cpu(), ai, hm)

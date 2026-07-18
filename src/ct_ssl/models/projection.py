@@ -1,17 +1,4 @@
-"""SimCLR/MoCo-style projection head.
-
-Critical design constraints from the audit:
-  * Must contain ``BatchNorm1d`` between linear layers (controls
-    feature variance drift).
-  * The final output is L2-normalised **after** the last BN so the
-    NT-Xent logits are well-scaled.
-  * The head is parameter-shared across the two augmented views (same
-    Module used twice).
-"""
-
 from __future__ import annotations
-
-from typing import Optional
 
 import torch
 import torch.nn as nn
@@ -19,8 +6,6 @@ import torch.nn.functional as F
 
 
 class SimCLRProjection(nn.Module):
-    """in_dim -> hidden -> out_dim with BN + ReLU between linears,
-    and a final L2 normalisation."""
 
     def __init__(
         self,
@@ -48,7 +33,6 @@ class SimCLRProjection(nn.Module):
         self.hidden_dim = hidden_dim
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # Flatten any leading dims, then re-shape.
         original_shape = x.shape
         x = x.reshape(-1, original_shape[-1])
         z = self.net(x)

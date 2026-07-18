@@ -1,8 +1,5 @@
-"""Utility helpers: seeding, AMP, memory budget logging."""
-
 from __future__ import annotations
 
-import os
 import random
 from contextlib import contextmanager
 from typing import Iterator
@@ -22,7 +19,6 @@ def set_seed(seed: int) -> None:
 
 @contextmanager
 def autocast(enabled: bool = True, dtype: torch.dtype = torch.float16) -> Iterator[torch.amp.autocast]:
-    """Thin wrapper around torch.amp.autocast, falling back to no-op on CPU."""
     if not enabled or not torch.cuda.is_available():
         yield torch.amp.autocast("cuda", enabled=False, dtype=dtype)
         return
@@ -48,7 +44,6 @@ def free_cache() -> None:
 
 
 def assert_on_device(t: torch.Tensor, device: str, name: str = "tensor") -> None:
-    """Fail fast if a tensor drifted to the wrong device."""
     expected = torch.device(device)
     if t.device != expected:
         raise RuntimeError(

@@ -1,5 +1,3 @@
-"""Models subpackage."""
-
 from .backbones import load_radimagenet_resnet50, load_dinov1_resnet50, ResNet50Features
 from .merger import MergeSpec, MergedResNet, build_merge_spec
 from .grouped_merger import (

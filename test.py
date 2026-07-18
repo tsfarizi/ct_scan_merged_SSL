@@ -13,23 +13,6 @@
 #     name: python3
 # ---
 
-# %% [markdown]
-# # Unsupervised Validation Framework
-#
-# **Self-contained technical validation** for the CT anomaly detection pipeline.
-#
-# Three validation components:
-# 1. **Synthetic Anomaly Injection** — inject artificial lesions and verify the
-#    heatmap / anomaly index responds correctly.
-# 2. **Ablation Study** — compare the GA-merged multi-view backbone against a
-#    single-view (Axial-only) expert baseline across 269 new-patient slices.
-# 3. **t-SNE Latent Cluster Analysis** — project the 64-d PCA space to 2D and
-#    verify that normal tuples form a tight cluster while high-anomaly slices
-#    scatter as outliers.
-
-# %% [markdown]
-# ## Imports & GPU Setup
-
 # %%
 from pathlib import Path
 
@@ -74,9 +57,6 @@ from ct_ssl.eval import (
 
 print(f"device: {diag['device']} ({diag['name']})")
 print(f"torch {torch.__version__}  /  sklearn loaded")
-
-# %% [markdown]
-# ## Build Datasets & Load Pipeline State
 
 # %%
 manifest = build_manifest(CFG.data_root, CFG.view_aliases, CFG.excluded_dirs)
@@ -125,7 +105,6 @@ axial_backbone.eval()
 print("Axial-only backbone loaded.")
 
 # %%
-# Single PCA + scorer pipeline: compute training features once, then fit both
 _feats = []
 with torch.no_grad():
     for i in range(len(dataset)):
@@ -161,10 +140,6 @@ def extract_embeddings(model, pca_model, new_patients_dataset, device):
             })
     return results
 
-# %% [markdown]
-# ---
-# ## Component 1 - Synthetic Anomaly Injection
-
 # %%
 def inject_white_box(img, x, y, size=20, value=0.0):
     img = img.copy()
@@ -195,9 +170,9 @@ samples_injected = {
     "gaussian": inject_gaussian_noise(normal_gray, inj_x, inj_y, inj_size, 0.4),
 }
 
-_grid_size = 224 // 7  # 32 px per grid cell
-_inj_patch_row = inj_y // _grid_size  # 30//32 = 0
-_inj_patch_col = inj_x // _grid_size  # 160//32 = 5
+_grid_size = 224 // 7
+_inj_patch_row = inj_y // _grid_size
+_inj_patch_col = inj_x // _grid_size
 
 results_injection = []
 for label, img_2d in samples_injected.items():
@@ -220,7 +195,6 @@ for label, img_2d in samples_injected.items():
     _heat = HeatmapProjector(scorer, grid=7)
     hm = _heat.to_pixel(patch_64, target_hw=(224, 224))
     hot_y, hot_x = np.unravel_index(hm.argmax(), hm.shape)
-    # Per-patch Mahalanobis distance at injection location
     _inj_patch_score = float(scorer.raw_score(patch_64[_inj_patch_row, _inj_patch_col].unsqueeze(0))[0])
     results_injection.append({
         "label": label,
@@ -280,10 +254,6 @@ for col, key in enumerate(_img_keys):
 
 plt.tight_layout()
 plt.show()
-
-# %% [markdown]
-# ---
-# ## Component 2 - Ablation Study
 
 # %%
 print("Extracting Skenario A (axial-only)...")
@@ -349,10 +319,6 @@ _ax_hist.grid(alpha=0.3)
 plt.tight_layout()
 plt.show()
 
-# %% [markdown]
-# ---
-# ## Component 3 - Latent Cluster Analysis (t-SNE)
-
 # %%
 normal_embs = []
 with torch.no_grad():
@@ -406,10 +372,6 @@ _ax.grid(alpha=0.3)
 
 plt.tight_layout()
 plt.show()
-
-# %% [markdown]
-# ---
-# ## Summary
 
 # %%
 print("=" * 60)

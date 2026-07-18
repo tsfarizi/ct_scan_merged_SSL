@@ -1,14 +1,3 @@
-"""Generic supervised/contrastive pretraining loop with:
-
-  * Gradient accumulation (effective batch ≥ 64 even on 8GB VRAM)
-  * LinearWarmup + CosineAnnealing LR schedule
-  * AMP fp16
-  * Live progress callback for Marimo / tqdm
-
-Designed for Phase 1 — pretraining a single expert (RadImageNet or
-DINOv1 initialised) on a single-view SimCLR-style task.
-"""
-
 from __future__ import annotations
 
 import gc
@@ -26,23 +15,14 @@ from ..data.expert_dataset import ExpertSimCLRDataset, expert_collate
 from ..utils import autocast, free_cache
 
 
-# --------------------------------------------------------------------- #
-# Config                                                                 #
-# --------------------------------------------------------------------- #
-
-
 @dataclass
 class PretrainConfig:
     epochs: int = 20
     batch_size: int = 4
     accumulate_steps: int = 8
-    """Number of micro-batches per optimizer.step().  Effective batch =
-    batch_size * accumulate_steps."""
-
     lr: float = 3e-4
     weight_decay: float = 1e-4
     warmup_epochs: int = 5
-
     temperature: float = 0.1
     amp: bool = True
     log_every: int = 5
@@ -56,28 +36,16 @@ class PretrainResult:
     final_state: Optional[dict] = None
 
 
-# --------------------------------------------------------------------- #
-# NT-Xent (already in ct_ssl.loss, but we re-implement a 2-view version
-# here to avoid pulling in the cross-view code)                         #
-# --------------------------------------------------------------------- #
-
-
 def _nt_xent_pair(z1: torch.Tensor, z2: torch.Tensor, tau: float) -> torch.Tensor:
-    """Standard 2-view NT-Xent.  Inputs are (B, D) and already L2-normed."""
     B = z1.size(0)
-    z = torch.cat([z1, z2], dim=0)  # (2B, D)
-    sim = z @ z.t() / tau  # (2B, 2B)
+    z = torch.cat([z1, z2], dim=0)
+    sim = z @ z.t() / tau
     mask = torch.eye(2 * B, dtype=torch.bool, device=z.device)
     sim = sim.masked_fill(mask, float("-inf"))
     targets = torch.cat(
         [torch.arange(B, 2 * B, device=z.device), torch.arange(0, B, device=z.device)]
     )
     return F.cross_entropy(sim, targets)
-
-
-# --------------------------------------------------------------------- #
-# Main loop                                                              #
-# --------------------------------------------------------------------- #
 
 
 def pretrain_expert(
@@ -88,11 +56,6 @@ def pretrain_expert(
     device: str = "cuda",
     progress_cb: Optional[Callable[[dict], None]] = None,
 ) -> PretrainResult:
-    """Pretrain ``backbone + projection`` on a single-view SimCLR task.
-
-    Returns a :class:`PretrainResult` with the loss / lr history and the
-    best state_dict (lowest loss).
-    """
     loader = DataLoader(
         dataset,
         batch_size=cfg.batch_size,
@@ -125,7 +88,6 @@ def pretrain_expert(
         ep_loss = 0.0
         ep_n = 0
         for batch in loader:
-            # batch: (B, 2, 3, H, W)
             B = batch.size(0)
             x = batch.to(device, non_blocking=True)
             v1 = x[:, 0]
@@ -142,7 +104,6 @@ def pretrain_expert(
             micro_step += 1
 
             if micro_step % cfg.accumulate_steps == 0:
-                # Gradient clip — extra safety on small batches.
                 torch.nn.utils.clip_grad_norm_(params, max_norm=1.0)
                 optim.step()
                 scheduler.step()
@@ -158,10 +119,6 @@ def pretrain_expert(
                 "projection": {k: v.detach().cpu().clone() for k, v in projection.state_dict().items()},
             }
         free_cache()
-        # Drop any CPU-side garbage left behind by the data-loader +
-        # augmentation pipeline.  The default CPU allocator otherwise
-        # fragments and OOMs around epoch 40 with a "DefaultCPUAllocator"
-        # crash, even though VRAM is mostly idle.
         gc.collect()
 
         log = {"epoch": ep + 1, "loss": avg, "lr": optim.param_groups[0]["lr"]}

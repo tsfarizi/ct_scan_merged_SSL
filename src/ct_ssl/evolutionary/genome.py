@@ -1,9 +1,6 @@
-"""Genome: a vector of λ values plus mutation/crossover operators."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -11,7 +8,7 @@ import torch
 
 @dataclass
 class Genome:
-    vec: np.ndarray  # shape (n_blocks,), values in [0, 1]
+    vec: np.ndarray
     fitness: float = -1.0
 
     def __post_init__(self) -> None:
@@ -35,7 +32,6 @@ class Genome:
 
     @staticmethod
     def crossover(a: "Genome", b: "Genome", rng: np.random.Generator) -> "Genome":
-        # uniform crossover
         mask = rng.random(a.vec.shape) < 0.5
         child = np.where(mask, a.vec, b.vec)
         return Genome(vec=child.astype(np.float32))

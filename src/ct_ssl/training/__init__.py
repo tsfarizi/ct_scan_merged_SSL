@@ -1,5 +1,3 @@
-"""Training subpackage."""
-
 from .pretrain import pretrain_expert, PretrainConfig, PretrainResult
 from .classifier import (
     StrokeClassifier,
