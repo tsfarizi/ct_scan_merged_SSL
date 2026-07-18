@@ -4,3 +4,4 @@ checkpoints/
 data_index/
 __pycache__
 Validation/
+profiling_output/
