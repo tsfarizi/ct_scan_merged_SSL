@@ -7,3 +7,4 @@ pillow>=9.5.0
 tqdm>=4.65.0
 scikit-learn>=1.2.0
 huggingface_hub>=0.20.0
+streamlit>=1.62.0

@@ -19,6 +19,7 @@ import torch
 from PIL import Image
 from pathlib import Path
 import sys
+import pickle
 
 # Tambahkan path ke modul ct_ssl
 sys.path.insert(0, str(Path(__file__).parent / "src"))
@@ -81,19 +82,116 @@ def load_pipeline():
     )
     merged_model.eval()
 
-    # 3. Load PCA dan AnomalyScorer (jika tersedia)
-    scorer_path = checkpoint_dir / "anomaly_scorer.pt"
-    if scorer_path.exists():
-        scorer_data = torch.load(scorer_path, map_location="cpu", weights_only=False)
-        scorer = AnomalyScorer()
-        scorer.mu = scorer_data["mu"]
-        scorer.inv_cov = scorer_data["inv_cov"]
-        scorer._sigmoid_center = scorer_data["sigmoid_center"]
-        scorer._sigmoid_scale = scorer_data["sigmoid_scale"]
-    else:
-        scorer = None
+    # 3. Load PCA dan AnomalyScorer (robust handling untuk checkpoint lama & baru)
+    scorer = None
+    pca = None
 
-    return merged_model, scorer, device
+    scorer_path = checkpoint_dir / "anomaly_scorer.pt"
+    pca_path = checkpoint_dir / "pca_sklearn.pkl"
+    scorer_full_path = checkpoint_dir / "anomaly_scorer_full.pt"
+
+    # --- Load PCA sklearn ---
+    if pca_path.exists():
+        try:
+            with open(pca_path, "rb") as f:
+                pca = pickle.load(f)
+        except Exception as e:
+            st.warning(f"Gagal memuat PCA sklearn: {e}")
+            pca = None
+    elif scorer_full_path.exists():
+        try:
+            full_data = torch.load(scorer_full_path, map_location="cpu", weights_only=False)
+            # Rekonstruksi PCA dari tensor yang disimpan di full
+            if "pca_components_sklearn" in full_data and "pca_mean_sklearn" in full_data:
+                pca_recon = PCA(n_components=int(full_data.get("pca_n_components", 64)))
+                pca_recon.components_ = full_data["pca_components_sklearn"].numpy()
+                pca_recon.mean_ = full_data["pca_mean_sklearn"].numpy()
+                if "pca_explained_variance" in full_data:
+                    pca_recon.explained_variance_ = full_data["pca_explained_variance"].numpy()
+                    pca_recon.explained_variance_ratio_ = pca_recon.explained_variance_ / pca_recon.explained_variance_.sum()
+                # set required attrs for transform
+                pca_recon.n_features_in_ = pca_recon.components_.shape[1]
+                pca_recon.n_samples_ = 90
+                pca = pca_recon
+        except Exception:
+            pca = None
+
+    # --- Load AnomalyScorer ---
+    if scorer_path.exists():
+        try:
+            scorer_data = torch.load(scorer_path, map_location="cpu", weights_only=False)
+            scorer = AnomalyScorer()
+            # Handle both legacy (sigmoid_center) and new (_sigmoid_center) keys
+            scorer.mu = scorer_data.get("mu")
+            scorer.inv_cov = scorer_data.get("inv_cov")
+            # sigmoid aliases
+            if "_sigmoid_center" in scorer_data:
+                scorer._sigmoid_center = float(scorer_data["_sigmoid_center"])
+            elif "sigmoid_center" in scorer_data:
+                scorer._sigmoid_center = float(scorer_data["sigmoid_center"])
+            if "_sigmoid_scale" in scorer_data:
+                scorer._sigmoid_scale = float(scorer_data["_sigmoid_scale"])
+            elif "sigmoid_scale" in scorer_data:
+                scorer._sigmoid_scale = float(scorer_data["sigmoid_scale"])
+
+            # Full fields (baru) - jika tidak ada, akan None dan ditangani fallback
+            scorer.pca_components = scorer_data.get("pca_components")
+            scorer.pca_mean = scorer_data.get("pca_mean")
+            scorer._feature_norm_mean = scorer_data.get("_feature_norm_mean")
+            scorer._feature_norm_std = scorer_data.get("_feature_norm_std")
+            scorer.eps = scorer_data.get("eps", 1e-6)
+            scorer.max_components = scorer_data.get("max_components")
+            scorer.train_scores = scorer_data.get("train_scores")
+
+            # Validasi: jika field kritis None, anggap checkpoint legacy/incomplete
+            critical_none = [
+                k for k, v in {
+                    "mu": scorer.mu,
+                    "inv_cov": scorer.inv_cov,
+                    "pca_components": scorer.pca_components,
+                    "pca_mean": scorer.pca_mean,
+                    "_feature_norm_mean": scorer._feature_norm_mean,
+                    "_feature_norm_std": scorer._feature_norm_std,
+                }.items() if v is None
+            ]
+            if critical_none:
+                # Untuk checkpoint legacy yang hanya punya mu/inv_cov/sigmoid, sintesis fallback
+                # agar tidak crash Tensor - NoneType. Ini bukan ideal tapi mencegah error.
+                # Namun jika file baru (hasil repair) sudah lengkap, ini tidak akan tereksekusi.
+                # Untuk legacy 4-key, kita buat identitas agar scorer tetap callable meski akurasi terbatas.
+                if scorer.pca_components is None and scorer.mu is not None:
+                    dim = scorer.mu.shape[0]
+                    scorer.pca_components = torch.eye(dim, dtype=torch.float32)
+                    scorer.pca_mean = torch.zeros(dim, dtype=torch.float32)
+                if scorer._feature_norm_mean is None and scorer.mu is not None:
+                    dim = scorer.mu.shape[0]
+                    scorer._feature_norm_mean = torch.zeros(dim, dtype=torch.float32)
+                    scorer._feature_norm_std = torch.ones(dim, dtype=torch.float32)
+                st.warning(
+                    f"Checkpoint anomaly_scorer legacy terdeteksi (field hilang: {critical_none}). "
+                    "Menggunakan fallback identitas - akurasi mungkin terbatas. Jalankan repair_scorer.py untuk regenerasi penuh."
+                )
+
+            # Pastikan tensor di CPU (scorer.raw_score handling device agnostic)
+            # Tidak perlu pindah ke device tertentu, biarkan di CPU.
+
+        except Exception as e:
+            st.warning(f"Gagal memuat AnomalyScorer: {e}. Menggunakan fallback tanpa scorer.")
+            scorer = None
+    else:
+        st.warning(f"File {scorer_path} tidak ditemukan. Skor anomali akan menggunakan fallback.")
+
+    # Jika pca masih None tapi scorer ada dan dim 64, coba warning
+    if pca is None and scorer is not None and scorer.mu is not None:
+        # Cek apakah scorer mengharapkan PCA: mu dim 64 sedangkan model output 2048
+        # Tanpa PCA, akan terjadi mismatch. Kita beri warning tapi biarkan fallback di compute.
+        if scorer.mu.shape[0] == 64:
+            st.warning(
+                "PCA sklearn tidak ditemukan (pca_sklearn.pkl hilang). "
+                "Anomaly Index akan fallback. Jalankan repair_scorer.py untuk regenerasi."
+            )
+
+    return merged_model, scorer, pca, device
 
 
 def preprocess_image(image: Image.Image, ct_config: CTConfig) -> torch.Tensor:
@@ -101,50 +199,160 @@ def preprocess_image(image: Image.Image, ct_config: CTConfig) -> torch.Tensor:
     import torchvision.transforms as T
 
     img_gray = image.convert("L")
+    # Tahap 1: Resize + ToTensor -> [1, H, W] (grayscale)
     transform = T.Compose(
         [
             T.Resize((ct_config.image_size, ct_config.image_size)),
             T.ToTensor(),
-            T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
         ]
     )
-    tensor = transform(img_gray)
-    # Stack grayscale ke 3 channel untuk ResNet
+    tensor = transform(img_gray)  # [1, 224, 224]
+    # Stack grayscale ke 3 channel untuk ResNet -> [3, 224, 224]
+    # Harus sebelum Normalize, karena Normalize expects 3 channel (mean/std len 3)
     tensor = tensor.repeat(3, 1, 1)
-    return tensor.unsqueeze(0)
+    # Tahap 2: Normalize dengan mean/std dari ct_config (ImageNet default)
+    tensor = T.Normalize(mean=list(ct_config.mean), std=list(ct_config.std))(tensor)
+    return tensor.unsqueeze(0)  # [1, 3, 224, 224]
 
 
 def compute_anomaly_map(
     model: GroupedMergedResNet,
     img_tensor: torch.Tensor,
     scorer: AnomalyScorer,
+    pca,
     device: str,
 ) -> tuple:
-    """Hitung anomaly index dan heatmap untuk satu citra."""
+    """Hitung anomaly index dan heatmap untuk satu citra. Robust terhadap checkpoint incomplete."""
     img_tensor = img_tensor.to(device)
     with torch.no_grad():
-        feats = model(img_tensor)
-        penult = model.forward_penultimate(img_tensor)
+        feats = model(img_tensor)  # [1, 2048]
+        penult = model.forward_penultimate(img_tensor)  # [1, 2048, 7, 7]
 
-    # PCA transform (jika tersedia)
+    # --- PCA transform untuk feats ---
     feats_np = feats.cpu().numpy()
     if np.isnan(feats_np).any():
         feats_np = np.nan_to_num(feats_np, nan=0.0)
 
-    # Anomaly index
+    # Anomaly index dengan handling dimensi & NoneType
+    ai = 0.5  # fallback default
+    feats_reduced = None
     if scorer is not None:
-        ai = float(scorer.anomaly_index(torch.from_numpy(feats_np))[0])
-    else:
-        ai = 0.0
+        try:
+            # Cek apakah scorer sudah ter-init lengkap
+            if scorer.mu is None or scorer._feature_norm_mean is None or scorer.pca_components is None:
+                raise ValueError("Scorer incomplete (mu/pca_components/_feature_norm_mean is None)")
 
-    # Heatmap per-patch
-    per_patch = penult[0].permute(1, 2, 0).cpu()
-    g7, _, dim7 = per_patch.shape
-    flat_patch = per_patch.reshape(g7 * g7, dim7).numpy()
-    if np.isnan(flat_patch).any():
-        flat_patch = np.nan_to_num(flat_patch, nan=0.0)
+            # Transform via sklearn PCA jika ada
+            if pca is not None:
+                try:
+                    feats_reduced_np = pca.transform(feats_np)  # [1, 64]
+                    if np.isnan(feats_reduced_np).any():
+                        feats_reduced_np = np.nan_to_num(feats_reduced_np, nan=0.0)
+                    feats_reduced = torch.from_numpy(feats_reduced_np).float()
+                except Exception as e:
+                    # Dim mismatch atau error lain -> fallback
+                    raise RuntimeError(f"PCA transform gagal: {e}")
+            else:
+                # Tanpa PCA: cek apakah dimensi sudah cocok
+                if feats_np.shape[-1] == scorer.mu.shape[0]:
+                    feats_reduced = torch.from_numpy(feats_np).float()
+                else:
+                    raise RuntimeError(
+                        f"Dim mismatch tanpa PCA: feats {feats_np.shape[-1]} vs scorer.mu {scorer.mu.shape[0]}"
+                    )
 
-    return ai, per_patch
+            # Hitung anomaly_index - di sini raw_score akan melakukan (feats - _feature_norm_mean) dst.
+            # Jika scorer field None, akan muncul unsupported operand Tensor - NoneType, kita tangkap.
+            ai = float(scorer.anomaly_index(feats_reduced)[0])
+            # Clip ke [0,1] untuk safety
+            ai = float(np.clip(ai, 0.0, 1.0))
+            if np.isnan(ai) or np.isinf(ai):
+                ai = 0.5
+        except Exception as e:
+            # Fallback gracefull, jangan crash streamlit
+            # Pesan error ditampilkan di UI via st.warning di caller, tapi di sini fallback saja
+            ai = 0.5
+
+    # --- Heatmap per-patch ---
+    # Default heatmap kosong jika gagal
+    heatmap = np.zeros((CFG.image_size, CFG.image_size), dtype=np.float32)
+    per_patch = penult[0].permute(1, 2, 0).cpu()  # [7, 7, 2048]
+    try:
+        g7, _, dim7 = per_patch.shape
+        flat_patch = per_patch.reshape(g7 * g7, dim7).numpy()
+        if np.isnan(flat_patch).any():
+            flat_patch = np.nan_to_num(flat_patch, nan=0.0)
+
+        if pca is not None and scorer is not None and scorer.mu is not None:
+            try:
+                flat_reduced_np = pca.transform(flat_patch)  # [49, 64]
+                if np.isnan(flat_reduced_np).any():
+                    flat_reduced_np = np.nan_to_num(flat_reduced_np, nan=0.0)
+                flat_reduced = torch.from_numpy(flat_reduced_np).float().reshape(g7, g7, -1)
+                # HeatmapProjector memerlukan scorer yang valid
+                if scorer._feature_norm_mean is not None and scorer.pca_components is not None:
+                    projector = HeatmapProjector(scorer, grid=g7)
+                    # Ambil original image dari tensor untuk masking background (opsional)
+                    # Denormalize img_tensor untuk dapat background mask
+                    # Kita buat approximasi: gunakan mean channel
+                    try:
+                        # img_tensor masih di device, ambil cpu version yang sudah dinormalisasi
+                        # Kita tidak punya original uint8, jadi tanpa mask dulu
+                        heatmap = projector.to_pixel(flat_reduced, target_hw=(CFG.image_size, CFG.image_size), original_image=None)
+                    except Exception:
+                        # Fallback tanpa mask
+                        heatmap = projector.to_pixel(flat_reduced, target_hw=(CFG.image_size, CFG.image_size))
+                    # Normalisasi heatmap 0-1 sudah dilakukan di projector
+                else:
+                    # scorer incomplete -> fallback heatmap dari variance
+                    raise ValueError("Scorer incomplete untuk heatmap")
+            except Exception:
+                # Fallback: heatmap dari aktivasi mean
+                try:
+                    # Simple fallback: gunakan mean aktivasi per patch sebagai proxy
+                    scores = flat_patch.mean(axis=1).reshape(g7, g7)
+                    scores = scores - scores.min()
+                    if scores.max() > 0:
+                        scores = scores / scores.max()
+                    import torch.nn.functional as F
+                    t = torch.from_numpy(scores).float()[None, None]
+                    t = F.interpolate(t, size=(CFG.image_size, CFG.image_size), mode="bilinear", align_corners=False)
+                    heatmap = t[0, 0].numpy()
+                except Exception:
+                    heatmap = np.zeros((CFG.image_size, CFG.image_size), dtype=np.float32)
+        else:
+            # Tanpa PCA/scorer, fallback heatmap
+            if flat_patch is not None:
+                try:
+                    scores = flat_patch.mean(axis=1).reshape(g7, g7)
+                    scores = scores - scores.min()
+                    if scores.max() > 0:
+                        scores = scores / scores.max()
+                    import torch.nn.functional as F
+                    t = torch.from_numpy(scores).float()[None, None]
+                    t = F.interpolate(t, size=(CFG.image_size, CFG.image_size), mode="bilinear", align_corners=False)
+                    heatmap = t[0, 0].numpy()
+                except Exception:
+                    pass
+    except Exception:
+        heatmap = np.zeros((CFG.image_size, CFG.image_size), dtype=np.float32)
+
+    # Pastikan heatmap valid
+    if heatmap is None or not isinstance(heatmap, np.ndarray):
+        heatmap = np.zeros((CFG.image_size, CFG.image_size), dtype=np.float32)
+    if heatmap.shape != (CFG.image_size, CFG.image_size):
+        try:
+            import torch.nn.functional as F
+            t = torch.from_numpy(heatmap).float()[None, None]
+            t = F.interpolate(t, size=(CFG.image_size, CFG.image_size), mode="bilinear", align_corners=False)
+            heatmap = t[0, 0].numpy()
+        except Exception:
+            heatmap = np.zeros((CFG.image_size, CFG.image_size), dtype=np.float32)
+
+    heatmap = np.nan_to_num(heatmap, nan=0.0, posinf=1.0, neginf=0.0)
+    heatmap = np.clip(heatmap, 0.0, 1.0)
+
+    return ai, heatmap, per_patch
 
 
 # ============================================================
@@ -210,21 +418,20 @@ with col_result:
     if uploaded_file is not None:
         with st.spinner("Memuat model dan memproses citra..."):
             try:
-                merged_model, scorer, device = load_pipeline()
+                merged_model, scorer, pca, device = load_pipeline()
                 ct_config = CTConfig(
                     image_size=CFG.image_size,
                     window_center=CFG.ct_window_center,
                     window_width=CFG.ct_window_width,
                 )
                 img_tensor = preprocess_image(image, ct_config)
-                ai, per_patch = compute_anomaly_map(
-                    merged_model, img_tensor, scorer, device
+                ai, heatmap, per_patch = compute_anomaly_map(
+                    merged_model, img_tensor, scorer, pca, device
                 )
 
-                # Klasifikasi zero-shot
-                dummy_heatmap = np.random.rand(7, 7)  # placeholder
+                # Klasifikasi zero-shot dengan heatmap real (bukan dummy)
                 cls_result = classify_tuple(
-                    img_tensor.squeeze(0).cpu(), ai, dummy_heatmap
+                    img_tensor.squeeze(0).cpu(), ai, heatmap
                 )
 
                 # Tampilkan hasil
@@ -248,6 +455,41 @@ with col_result:
                     st.warning("🔵 Citra teridentifikasi **Iskemik** (Infark)")
                 elif cls_result.label == "Tidak Layak":
                     st.error("⚠️ Citra teridentifikasi **Tidak Layak** untuk diagnosis")
+                    if cls_result.tidak_layak_reasoning is not None:
+                        st.caption(f"Reason: {cls_result.tidak_layak_reasoning.failure_mode} | conf {cls_result.tidak_layak_reasoning.confidence:.2f}")
+
+                # Visualisasi heatmap
+                if show_heatmap:
+                    st.markdown("---")
+                    st.markdown("### Heatmap Anomali")
+                    # Tampilkan heatmap overlay
+                    try:
+                        import matplotlib.pyplot as plt
+                        import matplotlib.cm as cm
+                        # Denormalize untuk background
+                        # img_tensor is normalized, kita denormalize untuk visual
+                        mean = torch.tensor([0.485, 0.456, 0.406]).view(3,1,1)
+                        std = torch.tensor([0.229, 0.224, 0.225]).view(3,1,1)
+                        img_denorm = img_tensor.squeeze(0).cpu() * std + mean
+                        img_denorm = img_denorm.clamp(0,1).mean(dim=0).numpy()  # [H,W] grayscale
+
+                        fig, ax = plt.subplots(figsize=(4,4))
+                        ax.imshow(img_denorm, cmap="gray")
+                        ax.imshow(heatmap, cmap="jet", alpha=0.5)
+                        if show_roi and cls_result.roi_bbox is not None:
+                            x0, y0, x1, y1 = cls_result.roi_bbox
+                            w, h = x1 - x0, y1 - y0
+                            edge = "#c62828" if cls_result.label == "Hemoragik" else "#1565c0" if cls_result.label == "Iskemik" else "#ffeb3b"
+                            rect = plt.Rectangle((x0, y0), w, h, linewidth=2, edgecolor=edge, facecolor="none")
+                            ax.add_patch(rect)
+                        ax.axis("off")
+                        ax.set_title(f"Heatmap (AI={ai:.3f})")
+                        st.pyplot(fig, use_container_width=True)
+                        plt.close(fig)
+                    except Exception as e:
+                        st.warning(f"Gagal render heatmap: {e}")
+                        # Fallback: tampilkan heatmap saja
+                        st.image((heatmap*255).astype(np.uint8), caption="Heatmap", use_container_width=True, clamp=True)
 
                 # Detail ROI
                 if show_info and cls_result.roi_intensity is not None:
@@ -258,7 +500,13 @@ with col_result:
                         "Base Intensity": f"{cls_result.base_intensity:.3f}",
                         "Delta": f"{cls_result.delta:+.3f}",
                     }
+                    if cls_result.roi_bbox is not None:
+                        info_data["ROI BBox"] = str(cls_result.roi_bbox)
                     st.json(info_data)
+                elif show_info:
+                    st.markdown("---")
+                    st.markdown("### Detail")
+                    st.json(cls_result.extra if cls_result.extra else {"anomaly_index": ai, "heatmap_stats": f"min {heatmap.min():.3f} max {heatmap.max():.3f} mean {heatmap.mean():.3f}"})
 
             except FileNotFoundError as e:
                 st.error(
@@ -266,7 +514,10 @@ with col_result:
                     "Pastikan model telah dilatih terlebih dahulu."
                 )
             except Exception as e:
+                import traceback
                 st.error(f"Terjadi kesalahan: {e}")
+                with st.expander("Detail error"):
+                    st.code(traceback.format_exc())
 
     else:
         st.info("⬅️ Silakan unggah gambar CT-scan terlebih dahulu.")

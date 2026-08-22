@@ -700,15 +700,55 @@ if ssl_module is not None and merged_model is not None:
     torch.save(merged_model.state_dict(), CFG.merged_backbone_path)
     torch.save(ssl_module.state_dict(), CFG.ssl_projection_path)
     if scorer is not None:
+        # Simpan FULL state agar tidak terjadi Tensor - NoneType di inference
         torch.save(
             {
                 "mu": scorer.mu,
                 "inv_cov": scorer.inv_cov,
                 "sigmoid_center": scorer._sigmoid_center,
                 "sigmoid_scale": scorer._sigmoid_scale,
+                "_sigmoid_center": scorer._sigmoid_center,
+                "_sigmoid_scale": scorer._sigmoid_scale,
+                "pca_components": scorer.pca_components,
+                "pca_mean": scorer.pca_mean,
+                "_feature_norm_mean": scorer._feature_norm_mean,
+                "_feature_norm_std": scorer._feature_norm_std,
+                "eps": scorer.eps,
+                "max_components": scorer.max_components,
+                "train_scores": scorer.train_scores,
             },
             CFG.checkpoint_dir / "anomaly_scorer.pt",
         )
+        # Simpan sklearn PCA terpisah (dibutuhkan untuk 2048->64 sebelum scorer)
+        try:
+            import pickle
+            with open(CFG.checkpoint_dir / "pca_sklearn.pkl", "wb") as _f:
+                pickle.dump(pca, _f)
+            # Juga simpan combined untuk kemudahan load single file
+            torch.save(
+                {
+                    "mu": scorer.mu,
+                    "inv_cov": scorer.inv_cov,
+                    "sigmoid_center": scorer._sigmoid_center,
+                    "sigmoid_scale": scorer._sigmoid_scale,
+                    "_sigmoid_center": scorer._sigmoid_center,
+                    "_sigmoid_scale": scorer._sigmoid_scale,
+                    "pca_components": scorer.pca_components,
+                    "pca_mean": scorer.pca_mean,
+                    "_feature_norm_mean": scorer._feature_norm_mean,
+                    "_feature_norm_std": scorer._feature_norm_std,
+                    "eps": scorer.eps,
+                    "max_components": scorer.max_components,
+                    "train_scores": scorer.train_scores,
+                    "pca_mean_sklearn": torch.from_numpy(pca.mean_),
+                    "pca_components_sklearn": torch.from_numpy(pca.components_),
+                    "pca_explained_variance": torch.from_numpy(pca.explained_variance_),
+                    "pca_n_components": pca.n_components_,
+                },
+                CFG.checkpoint_dir / "anomaly_scorer_full.pt",
+            )
+        except Exception as _e:
+            print(f"[save] WARN gagal simpan PCA: {_e}")
     if retriever is not None and retriever.embs is not None:
         torch.save(retriever.embs, CFG.checkpoint_dir / "faiss_index.pt")
     print(f"** Saved to ** `{CFG.checkpoint_dir}`")

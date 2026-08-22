@@ -14,3 +14,4 @@ Requires-Dist: pillow>=9.5.0
 Requires-Dist: tqdm>=4.65.0
 Requires-Dist: scikit-learn>=1.2.0
 Requires-Dist: huggingface_hub>=0.20.0
+Requires-Dist: streamlit>=1.62.0
