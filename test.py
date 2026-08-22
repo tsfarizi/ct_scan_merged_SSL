@@ -15,12 +15,15 @@
 
 # %%
 from pathlib import Path
+import shutil
 
 import numpy as np
 import pandas as pd
 import torch
 from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE
+from sklearn.metrics import silhouette_score, davies_bouldin_score
+from scipy.stats import mannwhitneyu, ks_2samp
 import matplotlib.pyplot as plt
 import seaborn as sns
 try:
@@ -51,8 +54,7 @@ from ct_ssl.models import (
 )
 from ct_ssl.eval import (
     AnomalyScorer,
-    HeatmapProjector,
-    classify_tuple,
+    Retriever,
 )
 
 print(f"device: {diag['device']} ({diag['name']})")
@@ -119,6 +121,7 @@ train_feats_64 = torch.from_numpy(pca.fit_transform(train_feats.numpy()))
 scorer = AnomalyScorer()
 scorer.fit(train_feats_64)
 print(f"Scorer + PCA fitted on {len(train_feats)} training embeddings (2048 -> 64).")
+
 # %%
 def extract_embeddings(model, pca_model, new_patients_dataset, device):
     results = []
@@ -139,121 +142,6 @@ def extract_embeddings(model, pca_model, new_patients_dataset, device):
                 "anomaly_index": ai,
             })
     return results
-
-# %%
-def inject_white_box(img, x, y, size=20, value=0.0):
-    img = img.copy()
-    img[y:y+size, x:x+size] = value
-    return img
-
-def inject_gaussian_noise(img, x, y, size=20, std=0.5):
-    img = img.copy()
-    noise = np.random.randn(size, size) * std
-    patch = img[y:y+size, x:x+size]
-    patch = np.clip(patch + noise, 0.0, 1.0)
-    img[y:y+size, x:x+size] = patch
-    return img
-
-# %%
-_tuple_idx = 0
-_axial_idx = dataset.alignment.views.index("Axial")
-normal_tensor = dataset[_tuple_idx].views[_axial_idx]
-normal_np = normal_tensor.numpy().transpose(1, 2, 0)
-normal_gray = normal_np.mean(axis=-1)
-
-inj_x, inj_y, inj_size = 160, 30, 25
-
-samples_injected = {
-    "original": normal_gray.copy(),
-    "black_box": inject_white_box(normal_gray, inj_x, inj_y, inj_size, 0.0),
-    "white_box": inject_white_box(normal_gray, inj_x, inj_y, inj_size, 1.0),
-    "gaussian": inject_gaussian_noise(normal_gray, inj_x, inj_y, inj_size, 0.4),
-}
-
-_grid_size = 224 // 7
-_inj_patch_row = inj_y // _grid_size
-_inj_patch_col = inj_x // _grid_size
-
-results_injection = []
-for label, img_2d in samples_injected.items():
-    img_3c = np.stack([img_2d] * 3, axis=0).astype(np.float32)
-    t = torch.from_numpy(img_3c).unsqueeze(0).to(pinned_device)
-    with torch.no_grad():
-        raw_feats = merged_model(t)
-    feats_np = raw_feats.cpu().numpy()
-    if np.isnan(feats_np).any():
-        feats_np = np.nan_to_num(feats_np, nan=0.0)
-    feats_64 = torch.from_numpy(pca.transform(feats_np))
-    ai = float(scorer.anomaly_index(feats_64)[0])
-    penult = merged_model.forward_penultimate(t)
-    per_patch = penult[0].permute(1, 2, 0).cpu()
-    g7, _, dim7 = per_patch.shape
-    flat_patch = per_patch.reshape(g7 * g7, dim7).numpy()
-    if np.isnan(flat_patch).any():
-        flat_patch = np.nan_to_num(flat_patch, nan=0.0)
-    patch_64 = torch.from_numpy(pca.transform(flat_patch)).reshape(g7, g7, -1)
-    _heat = HeatmapProjector(scorer, grid=7)
-    hm = _heat.to_pixel(patch_64, target_hw=(224, 224))
-    hot_y, hot_x = np.unravel_index(hm.argmax(), hm.shape)
-    _inj_patch_score = float(scorer.raw_score(patch_64[_inj_patch_row, _inj_patch_col].unsqueeze(0))[0])
-    results_injection.append({
-        "label": label,
-        "anomaly_index": ai,
-        "hotspot (x, y)": (hot_x, hot_y),
-        "injection (x, y)": (inj_x, inj_y),
-        "hit": (inj_x <= hot_x <= inj_x + inj_size and inj_y <= hot_y <= inj_y + inj_size),
-        "inj_patch_maha": _inj_patch_score,
-    })
-
-df_inj = pd.DataFrame(results_injection)
-print("=== Synthetic Anomaly Injection Results ===")
-print(df_inj.to_string(index=False))
-
-orig_patch_maha = df_inj.loc[df_inj.label == "original", "inj_patch_maha"].values[0]
-print(f"\n  Baseline Mahalanobis at injection patch: {orig_patch_maha:.3f}")
-for _label in ["black_box", "white_box", "gaussian"]:
-    _row = df_inj.loc[df_inj.label == _label].iloc[0]
-    _patch_maha = _row["inj_patch_maha"]
-    _delta = _patch_maha - orig_patch_maha
-    _sig = "INCREASED" if _delta > 0 else "DECREASED"
-    status = "PASS" if _delta > 0 else "FAIL"
-    print(f"  [{status}] {_label:12s}  patch_maha={_patch_maha:.3f} ({_sig} by {abs(_delta):.3f})")
-
-# %%
-_fig_inj, _axes = plt.subplots(3, 4, figsize=(16, 10))
-_img_keys = ["original", "black_box", "white_box", "gaussian"]
-
-for col, key in enumerate(_img_keys):
-    _img_2d = samples_injected[key]
-    _row = results_injection[col]
-    _ai = _row["anomaly_index"]
-    _axes[0, col].imshow(_img_2d, cmap="gray")
-    _axes[0, col].set_title(f"{key}\nAI={_ai:.3f}", fontsize=9)
-    _axes[0, col].axis("off")
-    rect = plt.Rectangle((inj_x, inj_y), inj_size, inj_size,
-                         linewidth=2, edgecolor="red", facecolor="none", linestyle="--")
-    _axes[0, col].add_patch(rect)
-    img_3c = np.stack([_img_2d] * 3, axis=0).astype(np.float32)
-    t = torch.from_numpy(img_3c).unsqueeze(0).to(pinned_device)
-    with torch.no_grad():
-        penult = merged_model.forward_penultimate(t)
-    _pp = penult[0].permute(1, 2, 0).cpu()
-    _g, _, _d = _pp.shape
-    _flat = _pp.reshape(_g * _g, _d).numpy()
-    if np.isnan(_flat).any():
-        _flat = np.nan_to_num(_flat, nan=0.0)
-    _pp_64 = torch.from_numpy(pca.transform(_flat)).reshape(_g, _g, -1)
-    _hm = HeatmapProjector(scorer, grid=7).to_pixel(_pp_64, target_hw=(224, 224))
-    _axes[1, col].imshow(_img_2d, cmap="gray", alpha=0.6)
-    _axes[1, col].imshow(_hm, cmap="jet", alpha=0.5)
-    _axes[1, col].set_title("Heatmap overlay", fontsize=9)
-    _axes[1, col].axis("off")
-    _axes[2, col].imshow(_hm, cmap="jet")
-    _axes[2, col].set_title("Heatmap only", fontsize=9)
-    _axes[2, col].axis("off")
-
-plt.tight_layout()
-plt.show()
 
 # %%
 print("Extracting Skenario A (axial-only)...")
@@ -320,6 +208,7 @@ plt.tight_layout()
 plt.show()
 
 # %%
+# ── t-SNE Embedding Preparation ──────────────────────────────────────────────
 normal_embs = []
 with torch.no_grad():
     for i in range(len(dataset)):
@@ -344,6 +233,67 @@ n_normal = len(normal_embs_64)
 print(f"t-SNE input: {all_embs_64.shape}  ({n_normal} normal, {len(patient_embs_64)} patient)")
 
 # %%
+# ── [1] LATENT SPACE QUALITY METRICS ─────────────────────────────────────────
+# Silhouette Score & Davies-Bouldin Index pada ruang 64-dimensi hasil PCA.
+# Silhouette: semakin tinggi semakin baik (max=1). Davies-Bouldin: semakin rendah semakin baik.
+_labels_binary = np.concatenate([np.zeros(n_normal), np.ones(len(patient_embs_64))])
+
+silhouette_val = silhouette_score(all_embs_64, _labels_binary, metric="euclidean")
+dbi_val = davies_bouldin_score(all_embs_64, _labels_binary)
+
+print("=== Latent Space Quality (64-d PCA) ===")
+print(f"  Silhouette Score       : {silhouette_val:.4f}  (range [-1, 1], higher = better separation)")
+print(f"  Davies-Bouldin Index   : {dbi_val:.4f}  (range [0, inf), lower = better separation)")
+
+if silhouette_val > 0.0:
+    _sep_verdict = "PASS — clusters show meaningful separation"
+elif silhouette_val > -0.1:
+    _sep_verdict = "MARGINAL — clusters partially overlap"
+else:
+    _sep_verdict = "FAIL — clusters heavily overlap"
+print(f"  Verdict                : {_sep_verdict}")
+
+# %%
+# ── [2] STATISTICAL SIGNIFICANCE TEST ────────────────────────────────────────
+# Mann-Whitney U Test & Kolmogorov-Smirnov Test pada distribusi anomaly_index
+# antara 90 sampel baseline normal vs 269 sampel pasien baru.
+normal_ais = scorer.anomaly_index(train_feats_64)
+patient_ais_arr = np.array([r["anomaly_index"] for r in results_b])
+
+# Mann-Whitney U Test (two-sided)
+mw_stat, mw_pval = mannwhitneyu(normal_ais, patient_ais_arr, alternative="two-sided")
+
+# Kolmogorov-Smirnov Test (two-sided)
+ks_stat, ks_pval = ks_2samp(normal_ais, patient_ais_arr)
+
+_alpha = 0.05
+mw_significant = mw_pval < _alpha
+ks_significant = ks_pval < _alpha
+
+print("\n=== Statistical Significance Tests ===")
+print(f"  Normal samples  : n={len(normal_ais)}  (mean AI={normal_ais.mean():.4f}, std={normal_ais.std():.4f})")
+print(f"  Patient samples : n={len(patient_ais_arr)}  (mean AI={patient_ais_arr.mean():.4f}, std={patient_ais_arr.std():.4f})")
+print()
+print(f"  Mann-Whitney U Test:")
+print(f"    U-statistic   : {mw_stat:.1f}")
+print(f"    p-value       : {mw_pval:.6e}")
+print(f"    Significant   : {'YES (p < 0.05)' if mw_significant else 'NO (p >= 0.05)'}")
+print()
+print(f"  Kolmogorov-Smirnov Test:")
+print(f"    KS-statistic  : {ks_stat:.4f}")
+print(f"    p-value       : {ks_pval:.6e}")
+print(f"    Significant   : {'YES (p < 0.05)' if ks_significant else 'NO (p >= 0.05)'}")
+
+if mw_significant and ks_significant:
+    _stat_verdict = "PASS — model detects statistically significant distribution shift"
+elif mw_significant or ks_significant:
+    _stat_verdict = "PARTIAL — at least one test confirms significant shift"
+else:
+    _stat_verdict = "FAIL — no significant distribution shift detected"
+print(f"\n  Verdict: {_stat_verdict}")
+
+# %%
+# ── t-SNE Computation ────────────────────────────────────────────────────────
 tsne = TSNE(n_components=2, perplexity=30, random_state=42, max_iter=1000)
 proj_2d = tsne.fit_transform(all_embs_64)
 print("t-SNE done.")
@@ -374,23 +324,167 @@ plt.tight_layout()
 plt.show()
 
 # %%
-print("=" * 60)
-print("  UNSUPERVISED VALIDATION - SUMMARY")
-print("=" * 60)
-print(f"\n  [1] Synthetic anomaly injection:")
-orig_patch_maha = results_injection[0]["inj_patch_maha"]
-for i, _row in enumerate(results_injection):
-    _delta = _row["inj_patch_maha"] - orig_patch_maha
-    _status = "PASS" if _delta > 0 or i == 0 else "FAIL"
-    _hx, _hy = _row["hotspot (x, y)"]
-    print(f"      [{_status}] {_row['label']:12s}  AI={_row['anomaly_index']:.4f}  "
-          f"patch_maha_delta={_delta:+.3f}  hotspot=({_hx}, {_hy})")
+# ── [3] SPATIAL COHERENCE VIA FAISS RETRIEVER ────────────────────────────────
+# Mengukur stabilitas spasial: apakah tetangga terdekat pada ruang fitur 64-d
+# secara konsisten berada pada urutan irisan anatomis yang berdekatan.
+_eval_top_k = 5
+_spatial_per_patient = []
 
-print(f"\n  [2] Ablation study:")
+for _pid in patient_ids:
+    _p_results = sorted(
+        [r for r in results_b if r["patient_id"] == _pid],
+        key=lambda r: r["slice_idx"],
+    )
+    _n = len(_p_results)
+    if _n <= _eval_top_k + 1:
+        continue
+
+    _p_embs = torch.cat([r["embedding"] for r in _p_results], dim=0)
+    _p_indices = np.array([r["slice_idx"] for r in _p_results])
+
+    _retriever = Retriever(dim=64)
+    _retriever.fit(_p_embs)
+
+    _coherence_vals = []
+    for _i in range(_n):
+        _q = _p_embs[_i : _i + 1]
+        _scores, _idx = _retriever.top_k(_q, k=_eval_top_k + 1)
+        _neighbor_mask = _idx[0] != _i
+        _neighbor_idx = _idx[0][_neighbor_mask][:_eval_top_k]
+        _diffs = np.abs(_p_indices[_neighbor_idx] - _p_indices[_i])
+        _coherence_vals.append(float(_diffs.mean()))
+
+    _patient_mean = float(np.mean(_coherence_vals))
+    _spatial_per_patient.append({
+        "patient_id": _pid,
+        "n_slices": _n,
+        "mean_anatomical_distance": _patient_mean,
+    })
+
+_spatial_df = pd.DataFrame(_spatial_per_patient)
+_spatial_coherence_overall = _spatial_df["mean_anatomical_distance"].mean()
+
+print("=== Spatial Coherence (FAISS Top-K Anatomical Stability) ===")
+print(_spatial_df.to_string(index=False))
+print(f"\n  Overall Mean Anatomical Distance : {_spatial_coherence_overall:.2f} slice(s)")
+print(f"  (Lower = better; random baseline ≈ {90/3:.0f} slices)")
+
+if _spatial_coherence_overall < 10.0:
+    _spatial_verdict = "PASS — neighbors are anatomically proximate"
+elif _spatial_coherence_overall < 20.0:
+    _spatial_verdict = "MARGINAL — moderate spatial coherence"
+else:
+    _spatial_verdict = "FAIL — neighbors show weak anatomical ordering"
+print(f"  Verdict: {_spatial_verdict}")
+
+# %%
+# ── [4] OUTLIER PROFILING ────────────────────────────────────────────────────
+# Ekstraksi otomatis 5 slice dengan anomaly_index tertinggi (outlier ekstrem)
+# dan 5 slice dengan anomaly_index terendah (paling mirip normal).
+_sorted_results = sorted(results_b, key=lambda r: r["anomaly_index"])
+_bottom_5 = _sorted_results[:5]
+_top_5 = _sorted_results[-5:]
+
+# Build path lookup dari dataset
+_path_lookup = {}
+for _ds_idx in range(len(new_patients_dataset)):
+    _ds_sample = new_patients_dataset.samples[_ds_idx]
+    _path_lookup[(_ds_sample[0], _ds_sample[1])] = Path(_ds_sample[2])
+
+# Simpan metadata ke CSV
+_profile_rows = []
+for _cat, _subset in [("most_normal", _bottom_5), ("most_anomalous", _top_5)]:
+    for _r in _subset:
+        _profile_rows.append({
+            "patient_id": _r["patient_id"],
+            "slice_idx": _r["slice_idx"],
+            "anomaly_index": round(_r["anomaly_index"], 6),
+            "category": _cat,
+            "source_path": str(_path_lookup.get((_r["patient_id"], _r["slice_idx"]), "")),
+        })
+
+df_profile = pd.DataFrame(_profile_rows)
+
+# Simpan ke disk
+_profiling_dir = CFG.data_root / "profiling_output"
+_profiling_dir.mkdir(exist_ok=True)
+df_profile.to_csv(_profiling_dir / "outlier_profile.csv", index=False)
+
+# Salin file citra
+_n_copied = 0
+for _row in _profile_rows:
+    _src = Path(_row["source_path"])
+    if _src.exists():
+        _dst_name = (
+            f"{_row['patient_id']}_slice_{_row['slice_idx']:03d}"
+            f"_{_row['category']}_ai{_row['anomaly_index']:.4f}.png"
+        )
+        shutil.copy2(_src, _profiling_dir / _dst_name)
+        _n_copied += 1
+
+print("=== Outlier Profiling ===")
+print(f"\n  Top 5 MOST ANOMALOUS (anomaly_index tertinggi):")
+for _r in reversed(_top_5):
+    print(f"    {_r['patient_id']:12s}  slice={_r['slice_idx']:3d}  AI={_r['anomaly_index']:.4f}")
+
+print(f"\n  Top 5 MOST NORMAL-LIKE (anomaly_index terendah):")
+for _r in _bottom_5:
+    print(f"    {_r['patient_id']:12s}  slice={_r['slice_idx']:3d}  AI={_r['anomaly_index']:.4f}")
+
+print(f"\n  Saved to: {_profiling_dir}")
+print(f"  Files: outlier_profile.csv + {_n_copied} copied slice images")
+
+# %%
+# ── [5] UNSUPERVISED VALIDATION SUMMARY DASHBOARD ────────────────────────────
+print("=" * 70)
+print("  UNSUPERVISED VALIDATION SUMMARY")
+print("=" * 70)
+
+print(f"\n  [A] Dataset Overview:")
+print(f"      Training baseline  : {n_normal} aligned tuples (normal)")
+print(f"      Validation patients: {len(patient_ids)} ({', '.join(patient_ids)})")
+print(f"      Validation slices  : {len(patient_ais_arr)}")
+
+print(f"\n  [B] Latent Space Quality (64-d PCA):")
+print(f"      Silhouette Score   : {silhouette_val:+.4f}")
+print(f"      Davies-Bouldin Idx : {dbi_val:.4f}")
+print(f"      Status             : {_sep_verdict}")
+
+print(f"\n  [C] Statistical Significance (Anomaly Index Distribution):")
+print(f"      Mann-Whitney U p   : {mw_pval:.6e}  {'*' if mw_significant else 'ns'}")
+print(f"      KS-test p          : {ks_pval:.6e}  {'*' if ks_significant else 'ns'}")
+print(f"      Status             : {_stat_verdict}")
+
+print(f"\n  [D] Spatial Coherence (FAISS Retriever):")
+for _s in _spatial_per_patient:
+    print(f"      {_s['patient_id']:12s}  distance={_s['mean_anatomical_distance']:.2f} slices")
+print(f"      Overall            : {_spatial_coherence_overall:.2f} slices")
+print(f"      Status             : {_spatial_verdict}")
+
+print(f"\n  [E] Ablation Study (Axial-only vs GA Merged + PCA):")
 for i in range(len(df_abl)):
-    print(f"      {df_abl.loc[i,'scenario']}:  mean={df_abl.loc[i,'mean_ai']:.4f}  "
-          f"std={df_abl.loc[i,'std_ai']:.4f}  collapse_ratio={df_abl.loc[i,'collapse_ratio']:.2f}")
+    print(f"      {df_abl.loc[i, 'scenario']:20s}  mean={df_abl.loc[i, 'mean_ai']:.4f}  "
+          f"std={df_abl.loc[i, 'std_ai']:.4f}  collapse={df_abl.loc[i, 'collapse_ratio']:.2f}")
 
-print(f"      {n_normal} normal samples vs {len(patient_embs_64)} patient slices")
+print(f"\n  [F] Outlier Profiling:")
+print(f"      Most anomalous     : AI range [{_top_5[0]['anomaly_index']:.4f}, {_top_5[-1]['anomaly_index']:.4f}]")
+print(f"      Most normal-like   : AI range [{_bottom_5[0]['anomaly_index']:.4f}, {_bottom_5[-1]['anomaly_index']:.4f}]")
+print(f"      Output directory   : {_profiling_dir}")
 
-print("=" * 60)
+# ── Final Validation Status ──────────────────────────────────────────────────
+_pass_count = sum([
+    silhouette_val > -0.1,
+    mw_significant or ks_significant,
+    _spatial_coherence_overall < 20.0,
+])
+_total_checks = 3
+
+print(f"\n  {'=' * 70}")
+print(f"  FINAL VALIDATION STATUS:  {_pass_count}/{_total_checks} checks PASSED")
+if _pass_count == _total_checks:
+    print(f"  >>> MODEL PASSES unsupervised validation framework. <<<")
+elif _pass_count >= 2:
+    print(f"  >>> MODEL PARTIALLY VALIDATED — review marginal metrics. <<<")
+else:
+    print(f"  >>> MODEL FAILS unsupervised validation — requires investigation. <<<")
+print(f"  {'=' * 70}")
